@@ -99,10 +99,15 @@ def test_parse_request_rejects_bad_days(days):
         stonks.parse_request([days])
 
 
-@pytest.mark.parametrize("ticker", ["@everyone", "<@123>", "a/b", "../x", "x?y", "#x", "a" * 41])
+@pytest.mark.parametrize("ticker", ["@everyone", "<@123>", "a/b", "../x", "x?y", "#x", "a" * 81])
 def test_parse_request_rejects_bad_tickers(ticker):
-    with pytest.raises(StonksError, match="Tickers may only contain"):
+    with pytest.raises(StonksError, match="Tickers may only contain .* at most 80 characters"):
         stonks.parse_request(["30", ticker])
+
+
+def test_parse_request_accepts_long_coin_ids():
+    coin_id = "blackrock-usd-institutional-digital-liquidity-fund"
+    assert stonks.parse_request(["30", coin_id]) == (30, [coin_id.upper()])
 
 
 def test_parse_request_limits_ticker_count():
@@ -135,6 +140,15 @@ def test_all_tickers_failing_raises_with_reasons(chart):
         chart.create(30, ["FOO"])
 
 
+def test_longest_failure_message_fits_in_a_discord_message(chart):
+    responses = [FakeResponse(200, {})] * stonks.MAX_TICKERS
+    chart.polygon_provider = provider_with(stonks.PolygonProvider, *responses, api_key="key")
+    _, tickers = stonks.parse_request(["30", *(f"X:{i}".ljust(80, "A") for i in range(stonks.MAX_TICKERS))])
+    with pytest.raises(StonksError, match="no data for this period") as excinfo:
+        chart.create(30, tickers)
+    assert len(f"Error generating chart: {excinfo.value}") <= 2000
+
+
 def test_x_axis_covers_every_series(chart):
     stock = make_series(n=5 * 24)  # starts first, ends two days early
     crypto = make_series(n=7 * 24, start=START_MS + 5 * 60_000)
@@ -157,6 +171,12 @@ def test_missing_polygon_key_only_skips_stocks(chart):
     chart.polygon_provider = stonks.PolygonProvider(None)
     _, failures = chart.create(30, ["BTC", "X:AAPL"])
     assert failures == {"X:AAPL": "POLYGON API key not set"}
+
+
+def test_malformed_polygon_key_only_skips_stocks(chart):
+    chart.polygon_provider = stonks.PolygonProvider("\u201cSECRET\u201d")
+    _, failures = chart.create(30, ["BTC", "X:AAPL"])
+    assert failures == {"X:AAPL": "the Polygon.io API key contains invalid characters"}
 
 
 def test_failed_coin_lookup_only_skips_looked_up_tickers(chart):
@@ -274,6 +294,16 @@ def test_line_breaks_around_api_keys_are_removed():
     # http.client rejects them with an error message that contains the key
     assert stonks.PolygonProvider("SECRET\n").http.headers == {"Authorization": "Bearer SECRET"}
     assert stonks.CoinGeckoProvider(" SECRET\r\n").http.headers == {"x-cg-demo-api-key": "SECRET"}
+
+
+@pytest.mark.parametrize("key", ["\u201cSECRET\u201d", "SECRET\u200b", "SEC\nRET", "SEC\x00RET"])
+@pytest.mark.parametrize("provider_class", [stonks.PolygonProvider, stonks.CoinGeckoProvider])
+def test_malformed_api_keys_are_reported_without_being_sent_or_logged(provider_class, key, caplog):
+    provider = provider_with(provider_class, api_key=key)
+    with pytest.raises(StonksError, match="API key contains invalid characters") as excinfo:
+        provider._get_json("https://api.example/x")
+    assert provider.http.requests == []
+    assert "SEC" not in str(excinfo.value) + caplog.text
 
 
 @pytest.mark.parametrize("days, interval", [(1, "minute"), (45, "minute"), (46, "day"), (365, "day")])

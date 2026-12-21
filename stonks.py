@@ -42,8 +42,10 @@ MAX_DAYS = 3650
 MAX_TICKERS = 10
 TICKS_NUM = 11
 STOCK_PREFIX = "X:"
-# Letters, digits and . : _ - (e.g. BTC, avalanche-2, X:BRK.B)
-TICKER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,39}")
+# Letters, digits and . : _ - (e.g. BTC, avalanche-2, X:BRK.B). Some CoinGecko ids are long, but
+# a reply that lists MAX_TICKERS skipped tickers must fit in a Discord message (2000 characters)
+MAX_TICKER_LENGTH = 80
+TICKER_PATTERN = re.compile(rf"[A-Za-z0-9][A-Za-z0-9.:_-]{{0,{MAX_TICKER_LENGTH - 1}}}")
 # Polygon.io symbols are case-sensitive: preferred shares have a lowercase p (e.g. X:BACpB, X:TYp)
 # and rights end in a lowercase r (e.g. X:CELGr)
 CASE_SENSITIVE_STOCK_PATTERN = re.compile(r"[Xx]:[A-Z]+(?:p[A-Z]?|r)")
@@ -119,6 +121,8 @@ class DataProvider:
     def __init__(self, api_key: str | None = None):
         # A pasted key may end in a line break, which isn't allowed in headers
         self.api_key = api_key.strip() if api_key else None
+        # Other stray characters (e.g. curly quotes) can't be sent either, see _get_json
+        self._api_key_valid = not self.api_key or (self.api_key.isascii() and self.api_key.isprintable())
         # API keys travel in headers, never in URLs, so they can't leak into error messages or logs
         self.http = urllib3.PoolManager(
             timeout=HTTP_TIMEOUT, retries=HTTP_RETRIES, headers=self._auth_headers()
@@ -140,6 +144,8 @@ class DataProvider:
 
     def _get_json(self, url: str, fields: dict[str, object] | None = None):
         """GET a JSON document, turning every failure into a StonksError."""
+        if not self._api_key_valid:
+            raise StonksError(f"the {self.name} API key contains invalid characters")
         try:
             response = self._request(url, fields)
         except HTTPError as e:
@@ -297,7 +303,10 @@ def parse_tickers(values: Sequence[str]) -> list[str]:
     tickers: list[str] = []
     for value in values:
         if not TICKER_PATTERN.fullmatch(value):
-            raise StonksError("Tickers may only contain letters, digits and . : _ - (e.g. BTC or X:AAPL).")
+            raise StonksError(
+                "Tickers may only contain letters, digits and . : _ - (e.g. BTC or X:AAPL), "
+                f"and at most {MAX_TICKER_LENGTH} characters."
+            )
         if CASE_SENSITIVE_STOCK_PATTERN.fullmatch(value):
             ticker = STOCK_PREFIX + value[len(STOCK_PREFIX):]
         else:
