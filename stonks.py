@@ -226,38 +226,36 @@ class CoinGeckoProvider(DataProvider):
 
         if unknown:
             try:
-                found = self._lookup_symbols(unknown)
+                found = self._lookup_coins(unknown)
             except StonksError as e:
                 # Don't guess that the ticker is a coin id: it may be the id of a different coin
-                logger.warning("CoinGecko symbol lookup failed: %s", e)
+                logger.warning("CoinGecko coin lookup failed: %s", e)
                 return coin_ids, dict.fromkeys(unknown, str(e))
             for ticker in unknown:
                 coin_id = found.get(ticker.lower())
                 if coin_id:
                     self._looked_up[ticker.upper()] = coin_id
-                # Not a known symbol: treat the ticker itself as a coin id
+                # Neither a known symbol nor a listed id: CoinGecko may still have its price history
                 coin_ids[ticker] = coin_id or ticker.lower()
         return coin_ids, {}
 
-    def _lookup_symbols(self, symbols: Sequence[str]) -> dict[str, str]:
-        """Find the coin with the largest market cap for each symbol."""
-        coins = self._get_json(
-            f"{COINGECKO_BASE_URL}/coins/markets",
-            {
-                "vs_currency": "usd",
-                "symbols": ",".join(symbol.lower() for symbol in symbols),
-                "include_tokens": "top",
-            },
-        )
-        if not isinstance(coins, list):
-            raise StonksError(f"unexpected response from {self.name}")
-
-        found: dict[str, str] = {}
-        for coin in coins:
-            if isinstance(coin, dict) and coin.get("symbol") and coin.get("id"):
-                # Results are sorted by market cap, so keep the first match
-                found.setdefault(str(coin["symbol"]).lower(), str(coin["id"]))
-        return found
+    def _lookup_coins(self, tickers: Sequence[str]) -> dict[str, str]:
+        """Find the coin with the largest market cap that has each ticker as its symbol or id."""
+        names = ",".join(ticker.lower() for ticker in tickers)
+        found: dict[str, tuple[float, str]] = {}
+        # Tiny coins use the ids of large ones as symbols (e.g. JUST), so always check both.
+        # CoinGecko ignores symbols in a request that has ids, so this takes two requests
+        for key, filters in (("symbol", {"symbols": names, "include_tokens": "top"}), ("id", {"ids": names})):
+            coins = self._get_json(f"{COINGECKO_BASE_URL}/coins/markets", {"vs_currency": "usd", **filters})
+            if not isinstance(coins, list):
+                raise StonksError(f"unexpected response from {self.name}")
+            for coin in coins:
+                if isinstance(coin, dict) and coin.get(key) and coin.get("id"):
+                    name = str(coin[key]).lower()
+                    market_cap = coin.get("market_cap") or 0  # null if unknown
+                    if name not in found or market_cap > found[name][0]:
+                        found[name] = market_cap, str(coin["id"])
+        return {name: coin_id for name, (_, coin_id) in found.items()}
 
     def get_historical_data(self, coin_id: str, days: int) -> tuple[np.ndarray, np.ndarray]:
         """Get (timestamps, prices) in USD for a CoinGecko coin id."""

@@ -26,7 +26,7 @@ The same options work as a slash command: `/stonks days:30 tickers:BTC ETH`.
 - **Cooldown**: each user can request one chart every 10 seconds.
 
 ### Supported Tickers
-- **Cryptocurrencies** (via CoinGecko): symbols like `BTC`, `ETH`, `SOL` or `DOGE`, in any case. A symbol shared by several coins means the one with the largest market cap. CoinGecko coin ids such as `avalanche-2` work too.
+- **Cryptocurrencies** (via CoinGecko): symbols like `BTC`, `ETH`, `SOL` or `DOGE`, in any case. CoinGecko coin ids such as `avalanche-2` work too. If several coins match, you get the one with the largest market cap.
 - **Stocks** (via Polygon.io, now Massive): `X:` followed by the stock symbol, e.g. `X:AAPL`, `X:MSFT`, `X:GOOG`. Preferred shares need a lowercase `p`, e.g. `X:BACpB`.
 
 ### Command Line

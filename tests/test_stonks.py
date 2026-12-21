@@ -62,7 +62,7 @@ def chart():
         return data[coin_id]
 
     chart.coingecko_provider.get_historical_data = coingecko_history
-    chart.coingecko_provider._lookup_symbols = lambda symbols: {}
+    chart.coingecko_provider._lookup_coins = lambda tickers: {}
     chart.polygon_provider.get_historical_data = lambda symbol, days: make_series(n=50, first=3, last=4)
     return chart
 
@@ -158,11 +158,11 @@ def test_missing_polygon_key_only_skips_stocks(chart):
     assert failures == {"X:AAPL": "POLYGON API key not set"}
 
 
-def test_failed_symbol_lookup_only_skips_looked_up_tickers(chart):
-    def failing_lookup(symbols):
+def test_failed_coin_lookup_only_skips_looked_up_tickers(chart):
+    def failing_lookup(tickers):
         raise StonksError("CoinGecko rate limit hit")
 
-    chart.coingecko_provider._lookup_symbols = failing_lookup
+    chart.coingecko_provider._lookup_coins = failing_lookup
     series, failures = chart.fetch(30, ["BTC", "HYPE", "X:AAPL"])
     assert [s.label for s in series] == ["BTC", "X:AAPL"]
     assert failures == {"HYPE": "CoinGecko rate limit hit"}
@@ -384,30 +384,56 @@ def test_known_coin_ids_are_not_mistaken_for_memecoin_symbols():
     }, {})
 
 
-def test_unknown_symbols_resolve_to_largest_coin_and_are_cached():
-    markets = [
-        {"symbol": "pepe", "id": "pepe"},
-        {"symbol": "wif", "id": "dogwifcoin"},
-        {"symbol": "wif", "id": "smaller-wif"},
+def test_unknown_tickers_resolve_to_largest_coin_and_are_cached():
+    by_symbol = [
+        {"symbol": "pepe", "id": "pepe", "market_cap": 3_000},
+        {"symbol": "wif", "id": "dogwifcoin", "market_cap": 2_000},
+        {"symbol": "wif", "id": "smaller-wif", "market_cap": 1_000},
+        {"symbol": "wif", "id": "unranked-wif", "market_cap": None},
     ]
-    provider = provider_with(stonks.CoinGeckoProvider, FakeResponse(200, markets))
-    assert provider.resolve_coin_ids(["PEPE", "WIF", "MATIC-NETWORK"]) == ({
-        "PEPE": "pepe", "WIF": "dogwifcoin", "MATIC-NETWORK": "matic-network",
+    by_id = [
+        {"symbol": "pepe", "id": "pepe", "market_cap": 3_000},
+        {"symbol": "pol", "id": "matic-network", "market_cap": None},
+    ]
+    provider = provider_with(stonks.CoinGeckoProvider, FakeResponse(200, by_symbol), FakeResponse(200, by_id))
+    assert provider.resolve_coin_ids(["PEPE", "WIF", "MATIC-NETWORK", "UNLISTED"]) == ({
+        "PEPE": "pepe", "WIF": "dogwifcoin", "MATIC-NETWORK": "matic-network", "UNLISTED": "unlisted",
     }, {})
-    _, url, fields = provider.http.requests[0]
-    assert url.endswith("/coins/markets")
-    assert fields["symbols"] == "pepe,wif,matic-network"
+    assert all(url.endswith("/coins/markets") for _, url, _ in provider.http.requests)
+    symbol_fields, id_fields = (fields for _, _, fields in provider.http.requests)
+    assert symbol_fields["symbols"] == id_fields["ids"] == "pepe,wif,matic-network,unlisted"
+    assert "ids" not in symbol_fields  # CoinGecko would ignore the symbols
 
-    assert provider.resolve_coin_ids(["WIF"]) == ({"WIF": "dogwifcoin"}, {})
-    assert len(provider.http.requests) == 1
+    assert provider.resolve_coin_ids(["WIF", "MATIC-NETWORK"]) == ({
+        "WIF": "dogwifcoin", "MATIC-NETWORK": "matic-network",
+    }, {})
+    assert len(provider.http.requests) == 2
 
 
 @pytest.mark.parametrize(
-    "response, reason",
-    [(FakeResponse(429), "rate limit"), (FakeResponse(200, {"error": "nonsense"}), "unexpected response")],
+    "symbol_market_cap, id_market_cap, coin_id",
+    [(2_388, 1_289_585_560, "just"), (None, 5, "just"), (5, None, "justcoin"), (5, 3, "justcoin")],
 )
-def test_failed_symbol_lookup_is_reported_instead_of_guessing(response, reason):
-    provider = provider_with(stonks.CoinGeckoProvider, response)
+def test_coin_ids_are_not_mistaken_for_symbols_of_smaller_coins(symbol_market_cap, id_market_cap, coin_id):
+    # JUST is the id of a large coin (symbol JST) and the symbol of a tiny one
+    provider = provider_with(
+        stonks.CoinGeckoProvider,
+        FakeResponse(200, [{"symbol": "just", "id": "justcoin", "market_cap": symbol_market_cap}]),
+        FakeResponse(200, [{"symbol": "jst", "id": "just", "market_cap": id_market_cap}]),
+    )
+    assert provider.resolve_coin_ids(["JUST"]) == ({"JUST": coin_id}, {})
+
+
+@pytest.mark.parametrize(
+    "responses, reason",
+    [
+        ([FakeResponse(429)], "rate limit"),
+        ([FakeResponse(200, {"error": "nonsense"})], "unexpected response"),
+        ([FakeResponse(200, [{"symbol": "lit", "id": "tiny-lit"}]), FakeResponse(429)], "rate limit"),
+    ],
+)
+def test_failed_coin_lookup_is_reported_instead_of_guessing(responses, reason):
+    provider = provider_with(stonks.CoinGeckoProvider, *responses)
     coin_ids, failures = provider.resolve_coin_ids(["BTC", "LIT"])
     assert coin_ids == {"BTC": "bitcoin"}
     assert list(failures) == ["LIT"]
