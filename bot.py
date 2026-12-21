@@ -172,7 +172,17 @@ async def stonks_command(
         await interaction.followup.send("Unexpected error while generating the chart.")
         return
 
-    await interaction.followup.send(text, file=file)
+    # Send the chart
+    try:
+        await interaction.followup.send(text, file=file)
+    except discord.HTTPException as e:
+        logger.error("Error sending chart: %s", e)
+        try:
+            await interaction.followup.send(
+                "Couldn't upload the chart. Does the bot have the Attach Files permission?"
+            )
+        except discord.HTTPException:
+            pass
 
 
 @client.event

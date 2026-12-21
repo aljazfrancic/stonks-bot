@@ -149,6 +149,14 @@ def test_slash_command_rejects_invalid_tickers(chart_requests):
     assert interaction.response.send_message.await_args.kwargs == {"ephemeral": True}
 
 
+def test_slash_command_reports_failed_upload(chart_requests):
+    interaction = make_interaction()
+    forbidden = discord.Forbidden(mock.Mock(status=403, reason="Forbidden"), "Missing Permissions")
+    interaction.followup.send.side_effect = [forbidden, None]
+    asyncio.run(bot.stonks_command.callback(interaction))
+    assert "Attach Files permission" in interaction.followup.send.await_args.args[0]
+
+
 def test_slash_command_is_registered():
     assert [command.name for command in bot.client.tree.get_commands()] == ["stonks"]
 
