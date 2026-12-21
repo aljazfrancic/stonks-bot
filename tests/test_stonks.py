@@ -146,6 +146,33 @@ def test_missing_polygon_key_only_skips_stocks(chart):
     assert failures == {"X:AAPL": "POLYGON API key not set"}
 
 
+def test_failed_symbol_lookup_only_skips_looked_up_tickers(chart):
+    def failing_lookup(symbols):
+        raise StonksError("CoinGecko rate limit hit")
+
+    chart.coingecko_provider._lookup_symbols = failing_lookup
+    series, failures = chart.fetch(30, ["BTC", "HYPE", "X:AAPL"])
+    assert [s.label for s in series] == ["BTC", "X:AAPL"]
+    assert failures == {"HYPE": "CoinGecko rate limit hit"}
+
+
+@pytest.mark.parametrize(
+    "days, covered, title",
+    [
+        (3650, 725, "3650 days asset price comparison (data covers 725 of 3650 days)"),
+        (365, 0, "365 days asset price comparison (data covers 1 of 365 days)"),
+        (365, 358, "365 days asset price comparison"),  # weekends and holidays at the edges
+        (3, 0.6, "3 days asset price comparison"),
+        (1, 1, "Last day asset price comparison"),
+    ],
+)
+def test_title_mentions_missing_data(chart, days, covered, title):
+    data = np.array([0, covered]) * stonks.DAY_MS + START_MS, np.array([1.0, 2.0])
+    chart.polygon_provider.get_historical_data = lambda symbol, days: data
+    fig, _ = chart.create(days, ["X:AAPL"])
+    assert fig.axes[0].get_title() == title
+
+
 def test_create_png_frees_the_figure(chart):
     figures = []
     create_chart = chart._create_matplotlib_chart
@@ -262,11 +289,25 @@ def test_requests_time_out(monkeypatch):
     assert result == {"error": "could not reach CoinGecko"}
 
 
+def test_rate_limits_are_not_retried():
+    # urllib3 would otherwise sleep for as long as Retry-After says, then try again
+    assert not stonks.HTTP_RETRIES.is_retry("GET", 429, has_retry_after=True)
+    assert stonks.HTTP_RETRIES.is_retry("GET", 503)
+
+
 def test_known_coin_symbols_need_no_lookup():
     provider = provider_with(stonks.CoinGeckoProvider)  # any request would fail: no canned responses
-    assert provider.resolve_coin_ids(["BTC", "sol", "DOGE", "UNI"]) == {
+    assert provider.resolve_coin_ids(["BTC", "sol", "DOGE", "UNI"]) == ({
         "BTC": "bitcoin", "sol": "solana", "DOGE": "dogecoin", "UNI": "uniswap",
-    }
+    }, {})
+
+
+def test_known_coin_ids_are_not_mistaken_for_memecoin_symbols():
+    # CoinGecko lists memecoins with symbols like BITCOIN and ETHEREUM
+    provider = provider_with(stonks.CoinGeckoProvider)  # any request would fail: no canned responses
+    assert provider.resolve_coin_ids(["BITCOIN", "ethereum", "AVALANCHE-2"]) == ({
+        "BITCOIN": "bitcoin", "ethereum": "ethereum", "AVALANCHE-2": "avalanche-2",
+    }, {})
 
 
 def test_unknown_symbols_resolve_to_largest_coin_and_are_cached():
@@ -276,20 +317,27 @@ def test_unknown_symbols_resolve_to_largest_coin_and_are_cached():
         {"symbol": "wif", "id": "smaller-wif"},
     ]
     provider = provider_with(stonks.CoinGeckoProvider, FakeResponse(200, markets))
-    assert provider.resolve_coin_ids(["PEPE", "WIF", "AVALANCHE-2"]) == {
-        "PEPE": "pepe", "WIF": "dogwifcoin", "AVALANCHE-2": "avalanche-2",
-    }
+    assert provider.resolve_coin_ids(["PEPE", "WIF", "MATIC-NETWORK"]) == ({
+        "PEPE": "pepe", "WIF": "dogwifcoin", "MATIC-NETWORK": "matic-network",
+    }, {})
     _, url, fields = provider.http.requests[0]
     assert url.endswith("/coins/markets")
-    assert fields["symbols"] == "pepe,wif,avalanche-2"
+    assert fields["symbols"] == "pepe,wif,matic-network"
 
-    assert provider.resolve_coin_ids(["WIF"]) == {"WIF": "dogwifcoin"}
+    assert provider.resolve_coin_ids(["WIF"]) == ({"WIF": "dogwifcoin"}, {})
     assert len(provider.http.requests) == 1
 
 
-def test_failed_symbol_lookup_falls_back_to_coin_ids():
-    provider = provider_with(stonks.CoinGeckoProvider, FakeResponse(429))
-    assert provider.resolve_coin_ids(["dogwifcoin"]) == {"dogwifcoin": "dogwifcoin"}
+@pytest.mark.parametrize(
+    "response, reason",
+    [(FakeResponse(429), "rate limit"), (FakeResponse(200, {"error": "nonsense"}), "unexpected response")],
+)
+def test_failed_symbol_lookup_is_reported_instead_of_guessing(response, reason):
+    provider = provider_with(stonks.CoinGeckoProvider, response)
+    coin_ids, failures = provider.resolve_coin_ids(["BTC", "LIT"])
+    assert coin_ids == {"BTC": "bitcoin"}
+    assert list(failures) == ["LIT"]
+    assert reason in failures["LIT"]
 
 
 def test_coingecko_rejects_more_than_365_days():

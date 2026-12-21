@@ -58,8 +58,12 @@ HTTP_RETRIES = urllib3.Retry(
     backoff_factor=0.5,
     status_forcelist=(500, 502, 503, 504),
     raise_on_status=False,
+    # Otherwise urllib3 also retries 429s, sleeping as long as the server asks (CoinGecko: 60 s)
+    respect_retry_after_header=False,
 )
 DAY_MS = 24 * 60 * 60 * 1000
+# Weekends, holidays and end-of-day plans leave gaps; mention missing data only beyond this
+MAX_GAP_DAYS = 10
 
 # CoinGecko coin ids for common tickers; other symbols are looked up via the API
 COINGECKO_IDS = {
@@ -82,6 +86,8 @@ COINGECKO_IDS = {
     "SHIB": "shiba-inu",
     "XLM": "stellar",
 }
+# Their ids work as tickers too. Some are also symbols of memecoins (e.g. BITCOIN), so never look them up
+KNOWN_COIN_IDS = frozenset(COINGECKO_IDS.values())
 
 
 class StonksError(Exception):
@@ -184,44 +190,52 @@ class CoinGeckoProvider(DataProvider):
     def _auth_headers(self) -> dict[str, str]:
         return {"x-cg-demo-api-key": self.api_key} if self.api_key else {}
 
-    def resolve_coin_ids(self, tickers: Sequence[str]) -> dict[str, str]:
-        """Map tickers (symbols like DOGE, or CoinGecko ids like avalanche-2) to coin ids."""
+    def resolve_coin_ids(self, tickers: Sequence[str]) -> tuple[dict[str, str], dict[str, str]]:
+        """Map tickers (symbols like DOGE, or CoinGecko ids like avalanche-2) to coin ids.
+
+        Returns {ticker: coin id} and {ticker: reason} for tickers that couldn't be looked up.
+        """
         coin_ids = {}
         unknown = []
         for ticker in tickers:
             coin_id = COINGECKO_IDS.get(ticker.upper()) or self._looked_up.get(ticker.upper())
-            if coin_id:
+            if ticker.lower() in KNOWN_COIN_IDS:
+                coin_ids[ticker] = ticker.lower()
+            elif coin_id:
                 coin_ids[ticker] = coin_id
             else:
                 unknown.append(ticker)
 
         if unknown:
-            found = self._lookup_symbols(unknown)
+            try:
+                found = self._lookup_symbols(unknown)
+            except StonksError as e:
+                # Don't guess that the ticker is a coin id: it may be the id of a different coin
+                logger.warning("CoinGecko symbol lookup failed: %s", e)
+                return coin_ids, dict.fromkeys(unknown, str(e))
             for ticker in unknown:
                 coin_id = found.get(ticker.lower())
                 if coin_id:
                     self._looked_up[ticker.upper()] = coin_id
                 # Not a known symbol: treat the ticker itself as a coin id
                 coin_ids[ticker] = coin_id or ticker.lower()
-        return coin_ids
+        return coin_ids, {}
 
     def _lookup_symbols(self, symbols: Sequence[str]) -> dict[str, str]:
         """Find the coin with the largest market cap for each symbol."""
-        try:
-            coins = self._get_json(
-                f"{COINGECKO_BASE_URL}/coins/markets",
-                {
-                    "vs_currency": "usd",
-                    "symbols": ",".join(symbol.lower() for symbol in symbols),
-                    "include_tokens": "top",
-                },
-            )
-        except StonksError as e:
-            logger.warning("CoinGecko symbol lookup failed: %s", e)
-            return {}
+        coins = self._get_json(
+            f"{COINGECKO_BASE_URL}/coins/markets",
+            {
+                "vs_currency": "usd",
+                "symbols": ",".join(symbol.lower() for symbol in symbols),
+                "include_tokens": "top",
+            },
+        )
+        if not isinstance(coins, list):
+            raise StonksError(f"unexpected response from {self.name}")
 
         found: dict[str, str] = {}
-        for coin in coins if isinstance(coins, list) else []:
+        for coin in coins:
             if isinstance(coin, dict) and coin.get("symbol") and coin.get("id"):
                 # Results are sorted by market cap, so keep the first match
                 found.setdefault(str(coin["symbol"]).lower(), str(coin["id"]))
@@ -325,7 +339,7 @@ class StonksChart:
     def fetch(self, days: int, tickers: Sequence[str]) -> tuple[list[Series], dict[str, str]]:
         """Fetch price history for each ticker; returns the series and {ticker: reason} for failures."""
         coins = [ticker for ticker in tickers if not is_stock(ticker)]
-        coin_ids = self.coingecko_provider.resolve_coin_ids(coins) if coins else {}
+        coin_ids, lookup_failures = self.coingecko_provider.resolve_coin_ids(coins)
 
         series: list[Series] = []
         failures: dict[str, str] = {}
@@ -336,6 +350,8 @@ class StonksChart:
                     timestamps, prices = self.polygon_provider.get_historical_data(
                         ticker[len(STOCK_PREFIX):], days
                     )
+                elif ticker in lookup_failures:
+                    raise StonksError(lookup_failures[ticker])
                 else:
                     logger.info("Fetching %s (%s) from CoinGecko", ticker, coin_ids[ticker])
                     timestamps, prices = self.coingecko_provider.get_historical_data(coin_ids[ticker], days)
@@ -421,7 +437,8 @@ class StonksChart:
         tick_times = widest.timestamps[np.linspace(0, widest.timestamps.shape[0] - 1, TICKS_NUM).astype(int)]
         ax.set_xticks(tick_times)
         ax.set_xticklabels([format_timestamp(t) for t in tick_times], rotation=45, ha="right")
-        ax.set_xlim(min(s.timestamps[0] for s in series), max(s.timestamps[-1] for s in series))
+        start, end = min(s.timestamps[0] for s in series), max(s.timestamps[-1] for s in series)
+        ax.set_xlim(start, end)
 
         # Y-axis configuration
         price_ticks = np.linspace(0, 1, 11)
@@ -436,7 +453,12 @@ class StonksChart:
         ax.set_ylabel("Normalized Price (%)")
 
         # Title
-        ax.set_title(f"{('Last day' if days == 1 else f'{days} days')} asset price comparison")
+        title = f"{('Last day' if days == 1 else f'{days} days')} asset price comparison"
+        covered = (end - start) / DAY_MS
+        if days - covered > MAX_GAP_DAYS:
+            # E.g. a recently listed stock, or an API plan with a short history
+            title += f" (data covers {max(1, round(covered))} of {days} days)"
+        ax.set_title(title)
 
 
 # Global chart instance
