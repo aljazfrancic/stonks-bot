@@ -62,6 +62,10 @@ HTTP_RETRIES = urllib3.Retry(
     respect_retry_after_header=False,
 )
 DAY_MS = 24 * 60 * 60 * 1000
+# Polygon.io returns at most 50000 bars and drops the newest ones beyond that. With overnight
+# trading a stock has up to 1380 minute bars per trading day, so longer charts use daily bars
+POLYGON_MAX_BARS = 50000
+MAX_MINUTE_BAR_DAYS = 45
 # Weekends, holidays and end-of-day plans leave gaps; mention missing data only beyond this
 MAX_GAP_DAYS = 10
 
@@ -159,14 +163,14 @@ class PolygonProvider(DataProvider):
 
         end_time = int(time.time() * 1000)
         start_time = end_time - days * DAY_MS
-        interval = "day" if days > 60 else "minute"
+        interval = "day" if days > MAX_MINUTE_BAR_DAYS else "minute"
         url = f"{POLYGON_BASE_URL}/ticker/{quote(symbol, safe='')}/range/1/{interval}/{start_time}/{end_time}"
 
-        data = self._get_json(url, {"limit": 50000})
+        data = self._get_json(url, {"limit": POLYGON_MAX_BARS})
         results = data.get("results") if isinstance(data, dict) else None
         if not results:
             logger.debug("Polygon.io response for %s: %s", symbol, data)
-            raise StonksError("no data for this period (unknown symbol or market closed?)")
+            raise StonksError("no data for this period (unknown symbol, market closed, or too recent for the API plan?)")
         if data.get("next_url"):
             logger.warning("Polygon.io returned only the first %d bars for %s", len(results), symbol)
 

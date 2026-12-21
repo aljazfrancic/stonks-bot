@@ -257,6 +257,21 @@ def test_api_keys_are_sent_in_headers_not_urls():
         assert "SECRET" not in url + json.dumps(fields)
 
 
+@pytest.mark.parametrize("days, interval", [(1, "minute"), (45, "minute"), (46, "day"), (365, "day")])
+def test_long_stock_charts_use_daily_bars(days, interval):
+    provider = provider_with(stonks.PolygonProvider, FakeResponse(200, {"results": [{"t": 1, "c": 2}]}), api_key="key")
+    provider.get_historical_data("AAPL", days)
+    _, url, _ = provider.http.requests[0]
+    assert f"/range/1/{interval}/" in url
+
+
+def test_minute_bars_fit_in_one_response():
+    # Beyond the limit Polygon.io drops the newest bars; US stocks trade up to 23 hours a day
+    weeks, extra_days = divmod(stonks.MAX_MINUTE_BAR_DAYS, 7)
+    trading_days = weeks * 5 + min(extra_days, 5)
+    assert trading_days * 23 * 60 <= stonks.POLYGON_MAX_BARS
+
+
 def test_network_errors_do_not_leak_api_keys(monkeypatch, closed_port, caplog):
     monkeypatch.setattr(stonks, "POLYGON_BASE_URL", f"http://127.0.0.1:{closed_port}")
     provider = stonks.PolygonProvider("SECRET")
