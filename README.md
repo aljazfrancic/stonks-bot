@@ -23,9 +23,9 @@
 
 ## BTC and Major Tech Stocks (365 days)
 ```text
-!stonks 365 BTC X:GOOG X:NVDA X:AAPL X:MSFT
+!stonks 365 BTC X:GOOG X:NVDA X:AAPL X:MSFT X:ANT
 ```
-![BTC and Tech Stocks](https://raw.githubusercontent.com/aljazfrancic/stonks-bot/charts/!stonks_365_BTC_X-GOOG_X-NVDA_X-AAPL_X-MSFT.svg)
+![BTC and Tech Stocks](https://raw.githubusercontent.com/aljazfrancic/stonks-bot/charts/!stonks_365_BTC_X-GOOG_X-NVDA_X-AAPL_X-MSFT_X-ANT.svg)
 
 ## Documentation
 

@@ -46,7 +46,7 @@ jobs:
           python stonks.py --save --format svg --strict 14
 
           # BTC and Major Stocks
-          python stonks.py --save --format svg --strict 365 BTC X:GOOG X:NVDA X:AAPL X:MSFT
+          python stonks.py --save --format svg --strict 365 BTC X:GOOG X:NVDA X:AAPL X:MSFT X:ANT
       - name: Publish pics to the charts branch
         # The charts branch is a single commit that every run replaces, so chart
         # updates never rewrite main or grow the repository history.
