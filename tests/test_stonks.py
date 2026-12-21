@@ -87,6 +87,11 @@ def test_parse_request_normalizes_tickers():
     assert stonks.parse_request(["30", "btc", "x:aapl", "BTC"]) == (30, ["BTC", "X:AAPL"])
 
 
+def test_parse_request_keeps_the_lowercase_p_of_preferred_shares():
+    # Polygon.io symbols are case-sensitive: BACPB doesn't exist
+    assert stonks.parse_request(["30", "X:BACpB", "x:BACpB", "x:shop", "Pepe"]) == (30, ["X:BACpB", "X:SHOP", "PEPE"])
+
+
 @pytest.mark.parametrize("days", ["abc", "0", "-5", "3651", "1.5", "@everyone"])
 def test_parse_request_rejects_bad_days(days):
     with pytest.raises(StonksError, match="Days must be a whole number"):
@@ -138,6 +143,13 @@ def test_x_axis_covers_every_series(chart):
     xmin, xmax = fig.axes[0].get_xlim()
     assert xmin <= stock[0][0]
     assert xmax >= crypto[0][-1]
+
+
+def test_series_with_a_single_point_is_visible(chart):
+    chart.polygon_provider.get_historical_data = lambda symbol, days: make_series(n=1)
+    fig, _ = chart.create(365, ["BTC", "X:NEW"])
+    markers = {line.get_label(): line.get_marker() for line in fig.axes[0].get_lines()}
+    assert markers == {"BTC": "None", "X:NEW": "o"}
 
 
 def test_missing_polygon_key_only_skips_stocks(chart):

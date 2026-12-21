@@ -44,6 +44,8 @@ TICKS_NUM = 11
 STOCK_PREFIX = "X:"
 # Letters, digits and . : _ - (e.g. BTC, avalanche-2, X:BRK.B)
 TICKER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,39}")
+# Polygon.io symbols are case-sensitive: preferred shares have a lowercase p (e.g. X:BACpB)
+PREFERRED_STOCK_PATTERN = re.compile(r"[Xx]:[A-Z]+p[A-Z]")
 
 # API Configuration
 POLYGON_BASE_URL = "https://api.polygon.io/v2/aggs"
@@ -292,12 +294,15 @@ def parse_days(value: str) -> int:
 
 
 def parse_tickers(values: Sequence[str]) -> list[str]:
-    """Validate tickers, normalize them to upper case and drop duplicates."""
+    """Validate tickers, normalize them to upper case (except preferred shares) and drop duplicates."""
     tickers: list[str] = []
     for value in values:
         if not TICKER_PATTERN.fullmatch(value):
             raise StonksError("Tickers may only contain letters, digits and . : _ - (e.g. BTC or X:AAPL).")
-        ticker = value.upper()
+        if PREFERRED_STOCK_PATTERN.fullmatch(value):
+            ticker = STOCK_PREFIX + value[len(STOCK_PREFIX):]
+        else:
+            ticker = value.upper()
         if ticker not in tickers:
             tickers.append(ticker)
     if len(tickers) > MAX_TICKERS:
@@ -418,8 +423,9 @@ class StonksChart:
             # Normalize prices
             normalized = s.prices / s.prices.max()
 
-            # Plot line
-            ax.plot(s.timestamps, normalized, linewidth=3, label=s.label)
+            # Plot line (a single point, e.g. a stock's first trading day, only shows up with a marker)
+            marker = "o" if len(s.prices) == 1 else None
+            ax.plot(s.timestamps, normalized, linewidth=3, marker=marker, label=s.label)
 
             # Add price labels for the first ticker
             if i == 0:
