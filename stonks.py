@@ -44,8 +44,9 @@ TICKS_NUM = 11
 STOCK_PREFIX = "X:"
 # Letters, digits and . : _ - (e.g. BTC, avalanche-2, X:BRK.B)
 TICKER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,39}")
-# Polygon.io symbols are case-sensitive: preferred shares have a lowercase p (e.g. X:BACpB)
-PREFERRED_STOCK_PATTERN = re.compile(r"[Xx]:[A-Z]+p[A-Z]")
+# Polygon.io symbols are case-sensitive: preferred shares have a lowercase p (e.g. X:BACpB, X:TYp)
+# and rights end in a lowercase r (e.g. X:CELGr)
+CASE_SENSITIVE_STOCK_PATTERN = re.compile(r"[Xx]:[A-Z]+(?:p[A-Z]?|r)")
 
 # API Configuration
 POLYGON_BASE_URL = "https://api.polygon.io/v2/aggs"
@@ -292,12 +293,12 @@ def parse_days(value: str) -> int:
 
 
 def parse_tickers(values: Sequence[str]) -> list[str]:
-    """Validate tickers, normalize them to upper case (except preferred shares) and drop duplicates."""
+    """Validate tickers, normalize them to upper case (except preferred shares and rights) and drop duplicates."""
     tickers: list[str] = []
     for value in values:
         if not TICKER_PATTERN.fullmatch(value):
             raise StonksError("Tickers may only contain letters, digits and . : _ - (e.g. BTC or X:AAPL).")
-        if PREFERRED_STOCK_PATTERN.fullmatch(value):
+        if CASE_SENSITIVE_STOCK_PATTERN.fullmatch(value):
             ticker = STOCK_PREFIX + value[len(STOCK_PREFIX):]
         else:
             ticker = value.upper()

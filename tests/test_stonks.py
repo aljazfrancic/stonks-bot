@@ -87,9 +87,10 @@ def test_parse_request_normalizes_tickers():
     assert stonks.parse_request(["30", "btc", "x:aapl", "BTC"]) == (30, ["BTC", "X:AAPL"])
 
 
-def test_parse_request_keeps_the_lowercase_p_of_preferred_shares():
-    # Polygon.io symbols are case-sensitive: BACPB doesn't exist
+def test_parse_request_keeps_the_lowercase_letters_of_preferred_shares_and_rights():
+    # Polygon.io symbols are case-sensitive: BACPB, TYP and CELGR don't exist
     assert stonks.parse_request(["30", "X:BACpB", "x:BACpB", "x:shop", "Pepe"]) == (30, ["X:BACpB", "X:SHOP", "PEPE"])
+    assert stonks.parse_request(["30", "x:TYp", "X:CELGr", "x:uber"]) == (30, ["X:TYp", "X:CELGr", "X:UBER"])
 
 
 @pytest.mark.parametrize("days", ["abc", "0", "-5", "3651", "1.5", "@everyone"])

@@ -27,7 +27,7 @@ The same options work as a slash command: `/stonks days:30 tickers:BTC ETH`.
 
 ### Supported Tickers
 - **Cryptocurrencies** (via CoinGecko): symbols like `BTC`, `ETH`, `SOL` or `DOGE`, in any case. CoinGecko coin ids such as `avalanche-2` work too. If several coins match, you get the one with the largest market cap.
-- **Stocks** (via Polygon.io, now Massive): `X:` followed by the stock symbol, e.g. `X:AAPL`, `X:MSFT`, `X:GOOG`. Preferred shares need a lowercase `p`, e.g. `X:BACpB`.
+- **Stocks** (via Polygon.io, now Massive): `X:` followed by the stock symbol, e.g. `X:AAPL`, `X:MSFT`, `X:GOOG`. Preferred shares need a lowercase `p`, e.g. `X:BACpB`, and rights a lowercase `r` at the end, e.g. `X:CELGr`.
 
 ### Command Line
 ```bash
