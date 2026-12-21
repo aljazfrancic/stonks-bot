@@ -21,7 +21,9 @@ python bot.py
 
 The same options work as a slash command: `/stonks days:30 tickers:BTC ETH`.
 
-- **Days**: 1 to 3650. CoinGecko's free API only covers the last 365 days, so crypto tickers are skipped for longer periods. Stock history depends on your Polygon.io plan (about two years on the free one). If the data covers much less than you asked for, the chart title says so.
+The chart shows how much each price has changed since the start of the period. Every line starts at 0% and ends with the ticker and its total change.
+
+- **Days**: 1 to 3650. CoinGecko's free API only covers the last 365 days, so crypto tickers are skipped for longer periods. Stock history depends on your Polygon.io plan (about two years on the free one). If the data covers much less than you asked for, the line below the chart title says so.
 - **Tickers**: up to 10 per chart. Tickers that can't be fetched are skipped, and the reply says which ones and why.
 - **Cooldown**: each user can request one chart every 10 seconds.
 

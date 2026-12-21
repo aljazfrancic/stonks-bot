@@ -20,27 +20,29 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import quote
 
-import matplotlib.patheffects as pe
-import matplotlib.style
+import matplotlib
 import numpy as np
 import urllib3
 from dotenv import load_dotenv
 from matplotlib.figure import Figure
+from matplotlib.font_manager import FontProperties, fontManager
+from matplotlib.lines import Line2D
+from matplotlib.textpath import TextPath
+from matplotlib.ticker import MaxNLocator
 from urllib3.exceptions import HTTPError, MaxRetryError, ProtocolError
 
 logger = logging.getLogger(__name__)
 
 # Configuration
-matplotlib.style.use("dark_background")
 COMMAND_PREFIX = "!stonks"
 DEFAULT_TICKERS = ["BTC", "ETH", "XMR", "AVAX"]
 DEFAULT_DAYS = 365
 MIN_DAYS = 1
 MAX_DAYS = 3650
 MAX_TICKERS = 10
-TICKS_NUM = 11
 STOCK_PREFIX = "X:"
 # Letters, digits and . : _ - (e.g. BTC, avalanche-2, X:BRK.B). Some CoinGecko ids are long, but
 # a reply that lists MAX_TICKERS skipped tickers must fit in a Discord message (2000 characters)
@@ -74,6 +76,31 @@ POLYGON_MAX_BARS = 50000
 MAX_MINUTE_BAR_DAYS = 45
 # Weekends, holidays and end-of-day plans leave gaps; mention missing data only beyond this
 MAX_GAP_DAYS = 10
+
+# Chart appearance. Discord shows charts about 550 pixels wide, so the figure is small and its text large
+FIGURE_SIZE = (10, 5.6)  # inches
+FIGURE_DPI = 200
+MARGIN = 26  # points (1/72 inch), like all sizes below
+TITLE_SIZE, SUBTITLE_SIZE, TICK_SIZE, LABEL_SIZE = 19, 11.5, 12, 13
+BACKGROUND = "#16181d"
+TEXT_COLOR = "#efefef"
+MUTED_TEXT_COLOR = "#a3a6ad"
+GRID_COLOR = "#2b2e35"
+ZERO_LINE_COLOR = "#6b6f78"
+# In this order, neighboring colors stay distinguishable with color blindness. Further lines
+# reuse the colors, but dashed
+LINE_COLORS = ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263")
+MAX_LABEL_LENGTH = 20
+# Show at least this many percentage points, so that the noise of a stablecoin doesn't fill the chart
+MIN_CHANGE_RANGE = 2
+MAX_TIME_TICKS = 8
+MINUTE_TICK_STEPS = (5, 15, 30, 60, 120, 180, 240, 360, 720, *(days * 24 * 60 for days in (1, 2, 4, 7, 14)))
+MONTH_TICK_STEPS = (1, 2, 3, 6, 12, 24)
+
+# Servers don't have Inter installed, so it ships with the bot
+for font_file in ("Inter-Regular.ttf", "Inter-Bold.ttf"):
+    fontManager.addfont(Path(__file__).parent / "fonts" / font_file)
+matplotlib.rcParams.update({"font.family": "Inter", "figure.facecolor": BACKGROUND, "axes.facecolor": BACKGROUND})
 
 # CoinGecko coin ids for common tickers; other symbols are looked up via the API
 COINGECKO_IDS = {
@@ -330,18 +357,82 @@ def describe_failures(failures: dict[str, str]) -> str:
     return ", ".join(f"{ticker} ({reason})" for ticker, reason in failures.items())
 
 
-def format_price(price: float) -> str:
-    """Two decimals, or three significant digits for prices below 1."""
-    if price >= 1 or price <= 0:
-        return f"{price:.2f}"
-    return f"{price:.{2 - math.floor(math.log10(price))}f}"
+def format_change(change: float, decimals: int = 1) -> str:
+    """Signed percentage, e.g. `+4.4%`."""
+    if round(change, decimals) == 0:
+        return f"{0:.{decimals}f}%"
+    return f"{change:+,.{decimals}f}%".replace("-", "\N{MINUS SIGN}")
 
 
-def format_timestamp(timestamp: float) -> str:
-    """Format a millisecond timestamp as a UTC date."""
-    return datetime.datetime.fromtimestamp(timestamp / 1000, datetime.UTC).strftime(
-        "%Y-%m-%d %H:%M UTC"
-    )
+def utc_datetime(timestamp: float) -> datetime.datetime:
+    """Convert a millisecond timestamp to a UTC datetime."""
+    return datetime.datetime.fromtimestamp(timestamp / 1000, datetime.UTC)
+
+
+def format_date(timestamp: float) -> str:
+    """Format a millisecond timestamp as a UTC date, e.g. `9 Dec 2026`."""
+    date = utc_datetime(timestamp)
+    return f"{date.day} {date:%b %Y}"
+
+
+def display_names(tickers: Sequence[str]) -> list[str]:
+    """Names for the chart: without the stock prefix (unless a coin has the same name) and not too long."""
+    names = []
+    for ticker in tickers:
+        name = ticker[len(STOCK_PREFIX):] if is_stock(ticker) else ticker
+        if name != ticker and name in tickers:
+            name = ticker
+        if len(name) > MAX_LABEL_LENGTH:
+            # Long coin ids often differ only at the end
+            name = name[:MAX_LABEL_LENGTH - 9] + "\N{HORIZONTAL ELLIPSIS}" + name[-8:]
+        names.append(name)
+    return names
+
+
+def time_ticks(start: float, end: float) -> tuple[list[float], list[str]]:
+    """Positions and labels for the time axis, at round UTC times, days or months."""
+    for minutes in MINUTE_TICK_STEPS:
+        step = minutes * 60_000
+        steps = range(math.ceil(start / step), math.floor(end / step) + 1)
+        if len(steps) <= MAX_TIME_TICKS:
+            ticks = [float(i * step) for i in steps]
+            dates = [utc_datetime(tick) for tick in ticks]
+            # Only midnight shows the date
+            return ticks, [f"{date.day} {date:%b}" if date.hour == date.minute == 0 else f"{date:%H:%M}" for date in dates]
+
+    first, last = utc_datetime(start), utc_datetime(end)
+    months = range(first.year * 12 + first.month, last.year * 12 + last.month)  # month starts within the chart
+    step = next((step for step in MONTH_TICK_STEPS if len(months) / step <= MAX_TIME_TICKS), MONTH_TICK_STEPS[-1])
+    dates = [datetime.datetime(m // 12, m % 12 + 1, 1, tzinfo=datetime.UTC) for m in months if m % step == 0]
+    if step >= 12:
+        labels = [f"{date:%Y}" for date in dates]
+    else:
+        # The first label and every January show the year
+        labels = [f"{date:%b\n%Y}" if i == 0 or date.month == 1 else f"{date:%b}" for i, date in enumerate(dates)]
+    return [date.timestamp() * 1000 for date in dates], labels
+
+
+def spread_labels(positions: Sequence[float], gap: float, top: float) -> np.ndarray:
+    """Move labels as little as possible so that they are `gap` apart and between 0 and `top`."""
+    order = np.argsort(positions, kind="stable")
+    offsets = np.arange(len(order)) * gap
+    # Without the gaps, the labels only have to be in order: average neighbors that aren't
+    groups: list[tuple[float, int]] = []
+    for position in np.asarray(positions, dtype=float)[order] - offsets:
+        size = 1
+        while groups and groups[-1][0] > position:
+            other, other_size = groups.pop()
+            position = (position * size + other * other_size) / (size + other_size)
+            size += other_size
+        groups.append((position, size))
+    spread = np.empty(len(order))
+    spread[order] = np.repeat(*zip(*groups)).clip(0, top - offsets[-1]) + offsets
+    return spread
+
+
+def text_width(text: str, size: float, weight: str = "normal") -> float:
+    """Width of a text in points."""
+    return TextPath((0, 0), text, size=size, prop=FontProperties(weight=weight)).get_extents().width
 
 
 def chart_filename(args: Sequence[str], format: str) -> str:
@@ -386,6 +477,9 @@ class StonksChart:
                     timestamps, prices = self.coingecko_provider.get_historical_data(coin_ids[ticker], days)
                 if not prices.max() > 0:
                     raise StonksError("no valid prices")
+                # Changes are relative to the first price, so it can't be 0
+                first = int(np.argmax(prices > 0))
+                timestamps, prices = timestamps[first:], prices[first:]
             except StonksError as e:
                 logger.warning("Skipping %s: %s", ticker, e)
                 failures[ticker] = str(e)
@@ -411,8 +505,8 @@ class StonksChart:
         buf = io.BytesIO()
         with self._render_lock:
             fig = self._create_matplotlib_chart(days, series, Figure)
-            fig.savefig(buf, format="png", dpi=300, bbox_inches="tight")
-            # The figure keeps its ~80 MB render alive inside reference cycles that Python
+            fig.savefig(buf, format="png", dpi=FIGURE_DPI)
+            # The figure keeps its ~9 MB render alive inside reference cycles that Python
             # only frees on a full collection; free it now so a long-running bot stays small
             del fig
             gc.collect()
@@ -421,74 +515,93 @@ class StonksChart:
     def _create_matplotlib_chart(
         self, days: int, series: Sequence[Series], figure_factory: Callable[..., Figure]
     ) -> Figure:
-        """Create the matplotlib chart with the given data."""
-        fig = figure_factory(figsize=(15, 6))
-        ax = fig.subplots()
-        mini = 1
+        """Create the matplotlib chart: the price change of each series since its first price."""
+        fig = figure_factory(figsize=FIGURE_SIZE)
+        width, height = (inches * 72 for inches in FIGURE_SIZE)
+        names = display_names([s.label for s in series])
+        changes = [(s.prices / s.prices[0] - 1) * 100 for s in series]
 
-        # Plot each ticker
-        for i, s in enumerate(series):
-            # Normalize prices
-            normalized = s.prices / s.prices.max()
+        # Limits: show every series in full, and always 0%
+        start, end = min(s.timestamps[0] for s in series), max(s.timestamps[-1] for s in series)
+        if start == end:
+            start, end = start - DAY_MS / 2, end + DAY_MS / 2
+        low, high = min(0, *(c.min() for c in changes)), max(0, *(c.max() for c in changes))
+        center, spread = (low + high) / 2, max(high - low, MIN_CHANGE_RANGE)
+        low, high = center - spread * 0.55, center + spread * 0.55
+        ticks = [t for t in MaxNLocator(7, steps=[1, 2, 5, 10]).tick_values(low, high) if low <= t <= high]
+        tick_labels = [format_change(t, 0 if ticks[1] - ticks[0] >= 1 else 1) for t in ticks]
 
-            # Plot line (a single point, e.g. a stock's first trading day, only shows up with a marker)
-            marker = "o" if len(s.prices) == 1 else None
-            ax.plot(s.timestamps, normalized, linewidth=3, marker=marker, label=s.label)
+        # Leave room for the texts around the plot
+        end_labels = [format_change(c[-1]) for c in changes]
+        name_x = 22
+        change_x = name_x + max(text_width(name, LABEL_SIZE, "bold") for name in names) + 10
+        left = MARGIN + max(text_width(label, TICK_SIZE) for label in tick_labels) + 8
+        right = width - MARGIN - max(text_width(label, LABEL_SIZE) for label in end_labels) - change_x
+        bottom, top = 48, height - 72
+        ax = fig.add_axes((left / width, bottom / height, (right - left) / width, (top - bottom) / height))
 
-            # Add price labels for the first ticker
-            if i == 0:
-                self._add_price_labels(ax, s.timestamps, normalized, s.prices)
+        self._add_title(fig, days, series, names)
+        ax.set_xlim(start, end)
+        ax.set_ylim(low, high)
+        ax.set_xticks(*time_ticks(start, end))
+        ax.set_yticks(ticks, tick_labels)
+        ax.tick_params(length=0, pad=8, labelsize=TICK_SIZE, labelcolor=MUTED_TEXT_COLOR)
+        ax.spines[:].set_visible(False)
+        ax.set_axisbelow(True)
+        ax.grid(axis="y", color=GRID_COLOR, linewidth=1)
+        ax.get_ygridlines()[int(np.argmin(np.abs(ticks)))].set(color=ZERO_LINE_COLOR, linewidth=1.4)
 
-            # Track global minimum
-            mini = min(mini, normalized.min())
-
-        # Set minimum y-limit
-        mini = min(mini, 0.9)
-
-        self._configure_chart_appearance(ax, days, series, mini)
-        fig.tight_layout()
+        # Label each line where it ends; lines that end close together get their labels moved apart
+        label_ys = spread_labels([(c[-1] - low) / (high - low) for c in changes], 1.7 * LABEL_SIZE / (top - bottom), 1)
+        to_axes = 1 / (right - left)
+        for i, (s, name, change, label, label_y) in enumerate(zip(series, names, changes, end_labels, label_ys)):
+            color = LINE_COLORS[i % len(LINE_COLORS)]
+            linestyle = "-" if i < len(LINE_COLORS) else (0, (3, 1.5))
+            ax.plot(
+                s.timestamps, change, label=s.label, color=color, linestyle=linestyle, linewidth=2.2,
+                marker="o", markevery=[-1], markersize=8, markeredgecolor=BACKGROUND, markeredgewidth=1.2,
+                clip_on=False,
+            )
+            end_x, end_y = (s.timestamps[-1] - start) / (end - start), (change[-1] - low) / (high - low)
+            fig.add_artist(Line2D(
+                [end_x, 1, 1 + 10 * to_axes, 1 + 17 * to_axes], [end_y, end_y, label_y, label_y],
+                transform=ax.transAxes, color=color, linestyle=linestyle, linewidth=1.1, alpha=0.75,
+            ))
+            style = {"transform": ax.transAxes, "color": TEXT_COLOR, "size": LABEL_SIZE, "va": "center_baseline"}
+            ax.text(1 + name_x * to_axes, label_y, name, weight="bold", **style)
+            ax.text(1 + change_x * to_axes, label_y, label, **style)
         return fig
 
-    def _add_price_labels(self, ax, timestamps: np.ndarray, normalized: np.ndarray, prices: np.ndarray) -> None:
-        """Add price labels to the chart."""
-        positions = np.linspace(0, timestamps.shape[0] - 1, TICKS_NUM).astype(int)
-        for x, y, price in zip(timestamps[positions], normalized[positions], prices[positions]):
-            ax.text(
-                x, y, format_price(price),
-                color="white", size=8, rotation=90,
-                path_effects=[pe.withStroke(linewidth=2, foreground="black")]
-            )
+    def _add_title(self, fig: Figure, days: int, series: Sequence[Series], names: Sequence[str]) -> None:
+        """Add a title, and a subtitle with the dates and what is missing."""
+        width, height = (inches * 72 for inches in FIGURE_SIZE)
+        fig.suptitle(
+            f"Price change over {'the last day' if days == 1 else f'{days} days'}",
+            x=MARGIN / width, y=1 - 32 / height, ha="left", va="center", size=TITLE_SIZE, weight="bold", color=TEXT_COLOR,
+        )
 
-    def _configure_chart_appearance(self, ax, days: int, series: Sequence[Series], mini: float) -> None:
-        """Configure the chart's visual appearance."""
-        # X-axis: tick labels from the series covering the longest time span,
-        # limits wide enough to show every series in full
-        widest = max(series, key=lambda s: s.timestamps[-1] - s.timestamps[0])
-        tick_times = widest.timestamps[np.linspace(0, widest.timestamps.shape[0] - 1, TICKS_NUM).astype(int)]
-        ax.set_xticks(tick_times)
-        ax.set_xticklabels([format_timestamp(t) for t in tick_times], rotation=45, ha="right")
         start, end = min(s.timestamps[0] for s in series), max(s.timestamps[-1] for s in series)
-        ax.set_xlim(start, end)
-
-        # Y-axis configuration
-        price_ticks = np.linspace(0, 1, 11)
-        ax.set_yticks(price_ticks)
-        ax.set_yticklabels((price_ticks * 100).astype(int))
-        ax.set_ylim(mini - 0.05, 1.05)
-
-        # Grid, legend and labels
-        ax.grid(linewidth=2, color="#595959", linestyle="--")
-        ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left")
-        ax.set_xlabel("Time")
-        ax.set_ylabel("Normalized Price (%)")
-
-        # Title
-        title = f"{('Last day' if days == 1 else f'{days} days')} asset price comparison"
+        dates = list(dict.fromkeys([format_date(start), format_date(end)]))  # just one if they are the same
+        notes = [" to ".join(dates) + " (UTC)"]
+        if len(series) > 1:
+            notes.append("every line starts at 0%")
         covered = (end - start) / DAY_MS
         if days - covered > MAX_GAP_DAYS:
             # E.g. a recently listed stock, or an API plan with a short history
-            title += f" (data covers {max(1, round(covered))} of {days} days)"
-        ax.set_title(title)
+            notes.append(f"data covers {max(1, round(covered))} of {days} days")
+        late = [(name, s) for name, s in zip(names, series) if s.timestamps[0] - start > MAX_GAP_DAYS * DAY_MS]
+        separator = "  \N{MIDDLE DOT}  "
+        subtitle = separator.join(notes)
+        if late:
+            subtitle += f"{separator}{len(late)} line{'s start' if len(late) > 1 else ' starts'} later"
+        if len(late) == 1:
+            name, s = late[0]
+            detailed = separator.join([*notes, f"{name} only from {format_date(s.timestamps[0])}"])
+            if text_width(detailed, SUBTITLE_SIZE) <= width - 2 * MARGIN:
+                subtitle = detailed
+        fig.text(
+            MARGIN / width, 1 - 54 / height, subtitle, va="center", size=SUBTITLE_SIZE, color=MUTED_TEXT_COLOR
+        )
 
 
 # Global chart instance
@@ -541,7 +654,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.save:
         os.makedirs(options.out_dir, exist_ok=True)
         filename = os.path.join(options.out_dir, chart_filename(options.args, options.format))
-        fig.savefig(filename, format=options.format, dpi=300, bbox_inches="tight")
+        fig.savefig(filename, format=options.format, dpi=FIGURE_DPI)
         logger.info("Chart saved as %s", filename)
     else:
         plt.show()

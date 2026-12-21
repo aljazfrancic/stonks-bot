@@ -1,6 +1,7 @@
 """Tests for stonks.py. No network access: providers and HTTP responses are faked."""
 
 import asyncio
+import datetime
 import json
 import logging
 import socket
@@ -12,6 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import urllib3
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 import stonks
 from stonks import StonksChart, StonksError
@@ -124,6 +126,29 @@ def test_parse_errors_do_not_echo_input(args):
 
 # --- chart creation -----------------------------------------------------------------------------
 
+def end_labels(fig):
+    """{name: change} as written at the ends of the lines."""
+    texts = [text.get_text() for text in fig.axes[0].texts]
+    return dict(zip(texts[::2], texts[1::2]))
+
+
+def subtitle(fig):
+    return fig.texts[-1].get_text()
+
+
+def assert_texts_fit(fig):
+    """No text is cut off at the edges of the image, and no two labels at the line ends overlap."""
+    canvas = FigureCanvasAgg(fig)
+    canvas.draw()
+    ax = fig.axes[0]
+    for text in [*fig.texts, *ax.texts, *ax.get_xticklabels(), *ax.get_yticklabels()]:
+        box = text.get_window_extent(canvas.get_renderer())
+        assert box.x0 >= 0 and box.y0 >= 0, text
+        assert box.x1 <= fig.bbox.width and box.y1 <= fig.bbox.height, text
+    boxes = [text.get_window_extent(canvas.get_renderer()) for text in ax.texts]
+    assert not any(a.overlaps(b) for i, a in enumerate(boxes) for b in boxes[i + 1:])
+
+
 def test_skipped_ticker_does_not_shift_labels(chart):
     fig, failures = chart.create(30, ["BTC", "FOO", "ETH"])
     ax = fig.axes[0]
@@ -131,7 +156,7 @@ def test_skipped_ticker_does_not_shift_labels(chart):
     assert list(lines) == ["BTC", "ETH"]
     assert lines["BTC"][-1] > lines["BTC"][0]  # rising data is labeled BTC
     assert lines["ETH"][-1] < lines["ETH"][0]  # falling data is labeled ETH
-    assert [text.get_text() for text in ax.get_legend().get_texts()] == ["BTC", "ETH"]
+    assert end_labels(fig) == {"BTC": "+100.0%", "ETH": "\N{MINUS SIGN}50.0%"}
     assert failures == {"FOO": "not found on CoinGecko"}
 
 
@@ -163,8 +188,74 @@ def test_x_axis_covers_every_series(chart):
 def test_series_with_a_single_point_is_visible(chart):
     chart.polygon_provider.get_historical_data = lambda symbol, days: make_series(n=1)
     fig, _ = chart.create(365, ["BTC", "X:NEW"])
-    markers = {line.get_label(): line.get_marker() for line in fig.axes[0].get_lines()}
-    assert markers == {"BTC": "None", "X:NEW": "o"}
+    line = fig.axes[0].get_lines()[1]
+    assert (line.get_label(), line.get_marker(), list(line.get_ydata())) == ("X:NEW", "o", [0])
+    assert end_labels(fig)["NEW"] == "0.0%"
+
+
+def test_changes_are_relative_to_the_first_nonzero_price(chart):
+    timestamps, _ = make_series(n=4)
+    chart.coingecko_provider.get_historical_data = lambda coin_id, days: (timestamps, np.array([0, 2, 0, 3.0]))
+    fig, _ = chart.create(1, ["BTC"])
+    line = fig.axes[0].get_lines()[0]
+    assert list(line.get_xdata()) == list(timestamps[1:])
+    assert list(line.get_ydata()) == pytest.approx([0, -100, 50])
+
+
+@pytest.mark.parametrize("days", [1, 3, 14, 30, 365, 3650])
+def test_texts_fit_with_the_most_and_longest_tickers(chart, days):
+    # All lines end at about the same price, and one starts much later than the others
+    def history(symbol, days):
+        n = 20 if symbol.startswith("9") else 100
+        return np.linspace(START_MS - days * stonks.DAY_MS * n / 100, START_MS, n), np.linspace(1, 150, n)
+
+    chart.polygon_provider.get_historical_data = history
+    _, tickers = stonks.parse_request([str(days), *(f"X:{i}".ljust(80, "W") for i in range(stonks.MAX_TICKERS))])
+    fig, _ = chart.create(days, tickers)
+    assert_texts_fit(fig)
+    styles = {(line.get_color(), line.get_linestyle()) for line in fig.axes[0].get_lines()}
+    assert len(styles) == stonks.MAX_TICKERS
+
+
+def test_stocks_keep_their_prefix_only_next_to_a_coin_of_the_same_name():
+    assert stonks.display_names(["X:AAPL", "X:ETH", "BTC", "X:BTC"]) == ["AAPL", "ETH", "BTC", "X:BTC"]
+
+
+@pytest.mark.parametrize(
+    "positions, expected",
+    [
+        ([0.5], [0.5]),
+        ([0.9, 0.1, 0.5], [0.9, 0.1, 0.5]),  # far enough apart
+        ([0.5, 0.52], [0.46, 0.56]),
+        ([0.0, 0.0, 0.8], [0.0, 0.1, 0.8]),  # not below the bottom
+        ([1.0, 0.99, 0.98], [1.0, 0.9, 0.8]),  # not above the top
+    ],
+)
+def test_spread_labels(positions, expected):
+    assert stonks.spread_labels(positions, 0.1, 1) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "start, days, expected",
+    [
+        ("2026-12-18T23:00", 3, ["19 Dec", "12:00", "20 Dec", "12:00", "21 Dec", "12:00"]),
+        ("2026-12-25T12:00", 14, ["27 Dec", "29 Dec", "31 Dec", "2 Jan", "4 Jan", "6 Jan", "8 Jan"]),
+        ("2025-12-22T00:00", 365, ["Jan\n2026", "Mar", "May", "Jul", "Sep", "Nov"]),
+        ("2025-06-15T00:00", 365, ["Jul\n2025", "Sep", "Nov", "Jan\n2026", "Mar", "May"]),
+        ("2016-12-24T00:00", 3650, ["2018", "2020", "2022", "2024", "2026"]),
+    ],
+)
+def test_time_ticks_are_round_dates(start, days, expected):
+    start = datetime.datetime.fromisoformat(start + "+00:00").timestamp() * 1000
+    ticks, labels = stonks.time_ticks(start, start + days * stonks.DAY_MS)
+    assert labels == expected
+    assert start <= ticks[0] and ticks[-1] <= start + days * stonks.DAY_MS
+
+
+def test_time_ticks_are_neither_missing_nor_crowded():
+    for days in range(stonks.MIN_DAYS, stonks.MAX_DAYS + 1):
+        ticks, labels = stonks.time_ticks(START_MS, START_MS + days * stonks.DAY_MS)
+        assert 4 <= len(ticks) == len(labels) <= stonks.MAX_TIME_TICKS, days
 
 
 def test_missing_polygon_key_only_skips_stocks(chart):
@@ -190,20 +281,29 @@ def test_failed_coin_lookup_only_skips_looked_up_tickers(chart):
 
 
 @pytest.mark.parametrize(
-    "days, covered, title",
+    "days, covered, title, missing",
     [
-        (3650, 725, "3650 days asset price comparison (data covers 725 of 3650 days)"),
-        (365, 0, "365 days asset price comparison (data covers 1 of 365 days)"),
-        (365, 358, "365 days asset price comparison"),  # weekends and holidays at the edges
-        (3, 0.6, "3 days asset price comparison"),
-        (1, 1, "Last day asset price comparison"),
+        (3650, 725, "Price change over 3650 days", "data covers 725 of 3650 days"),
+        (365, 0, "Price change over 365 days", "data covers 1 of 365 days"),
+        (365, 358, "Price change over 365 days", None),  # weekends and holidays at the edges
+        (3, 0.6, "Price change over 3 days", None),
+        (1, 1, "Price change over the last day", None),
     ],
 )
-def test_title_mentions_missing_data(chart, days, covered, title):
+def test_title_mentions_missing_data(chart, days, covered, title, missing):
     data = np.array([0, covered]) * stonks.DAY_MS + START_MS, np.array([1.0, 2.0])
     chart.polygon_provider.get_historical_data = lambda symbol, days: data
     fig, _ = chart.create(days, ["X:AAPL"])
-    assert fig.axes[0].get_title() == title
+    assert fig.get_suptitle() == title
+    assert subtitle(fig).partition("(UTC)")[2].strip(" \N{MIDDLE DOT}") == (missing or "")
+
+
+def test_subtitle_mentions_lines_that_start_later(chart):
+    late = make_series(n=5 * 24, start=START_MS + 25 * stonks.DAY_MS)
+    chart.coingecko_provider.get_historical_data = lambda coin_id, days: make_series(n=30 * 24)
+    chart.polygon_provider.get_historical_data = lambda symbol, days: late
+    assert subtitle(chart.create(30, ["BTC", "X:NEW"])[0]).endswith("NEW only from 3 Nov 2025")
+    assert subtitle(chart.create(30, ["BTC", "X:NEW", "X:NEWER"])[0]).endswith("2 lines start later")
 
 
 def test_create_png_frees_the_figure(chart):
@@ -224,11 +324,14 @@ def test_create_png_frees_the_figure(chart):
 
 
 @pytest.mark.parametrize(
-    "price, expected",
-    [(65432.1, "65432.10"), (1, "1.00"), (0.5, "0.500"), (0.0999, "0.0999"), (0.00001234, "0.0000123"), (0, "0.00")],
+    "change, decimals, expected",
+    [
+        (4.42, 1, "+4.4%"), (-49.27, 1, "\N{MINUS SIGN}49.3%"), (12626.4, 1, "+12,626.4%"),
+        (-0.04, 1, "0.0%"), (20, 0, "+20%"), (0, 0, "0%"),
+    ],
 )
-def test_format_price(price, expected):
-    assert stonks.format_price(price) == expected
+def test_format_change(change, decimals, expected):
+    assert stonks.format_change(change, decimals) == expected
 
 
 @pytest.mark.parametrize(
