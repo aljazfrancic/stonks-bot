@@ -28,7 +28,7 @@ import numpy as np
 import urllib3
 from dotenv import load_dotenv
 from matplotlib.figure import Figure
-from urllib3.exceptions import HTTPError
+from urllib3.exceptions import HTTPError, MaxRetryError, ProtocolError
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,8 @@ COINGECKO_BASE_URL = "https://api.coingecko.com/api/v3"
 # CoinGecko's free (public and demo) API only serves the last 365 days
 COINGECKO_MAX_DAYS = 365
 HTTP_TIMEOUT = urllib3.Timeout(connect=5, read=20)
-# Retry connection problems and server errors, but not hung reads or rate limits
+# Retry connection problems and server errors, but not hung reads or rate limits.
+# read=0 also covers dropped connections; DataProvider._request retries those
 HTTP_RETRIES = urllib3.Retry(
     total=2,
     read=0,
@@ -113,7 +114,8 @@ class DataProvider:
     name = "API"
 
     def __init__(self, api_key: str | None = None):
-        self.api_key = api_key
+        # A pasted key may end in a line break, which isn't allowed in headers
+        self.api_key = api_key.strip() if api_key else None
         # API keys travel in headers, never in URLs, so they can't leak into error messages or logs
         self.http = urllib3.PoolManager(
             timeout=HTTP_TIMEOUT, retries=HTTP_RETRIES, headers=self._auth_headers()
@@ -123,10 +125,20 @@ class DataProvider:
         """Headers that authenticate requests to this provider."""
         return {}
 
+    def _request(self, url: str, fields: dict[str, object] | None = None) -> urllib3.BaseHTTPResponse:
+        """GET a URL, trying once more if the server drops the connection."""
+        try:
+            return self.http.request("GET", url, fields=fields)
+        except MaxRetryError as e:
+            if not isinstance(e.reason, ProtocolError):
+                raise
+            logger.info("%s dropped the connection, trying again", self.name)
+        return self.http.request("GET", url, fields=fields)
+
     def _get_json(self, url: str, fields: dict[str, object] | None = None):
         """GET a JSON document, turning every failure into a StonksError."""
         try:
-            response = self.http.request("GET", url, fields=fields)
+            response = self._request(url, fields)
         except HTTPError as e:
             logger.warning("%s request failed: %s", self.name, e)
             raise StonksError(f"could not reach {self.name}") from e

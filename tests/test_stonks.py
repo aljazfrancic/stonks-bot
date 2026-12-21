@@ -257,6 +257,12 @@ def test_api_keys_are_sent_in_headers_not_urls():
         assert "SECRET" not in url + json.dumps(fields)
 
 
+def test_line_breaks_around_api_keys_are_removed():
+    # http.client rejects them with an error message that contains the key
+    assert stonks.PolygonProvider("SECRET\n").http.headers == {"Authorization": "Bearer SECRET"}
+    assert stonks.CoinGeckoProvider(" SECRET\r\n").http.headers == {"x-cg-demo-api-key": "SECRET"}
+
+
 @pytest.mark.parametrize("days, interval", [(1, "minute"), (45, "minute"), (46, "day"), (365, "day")])
 def test_long_stock_charts_use_daily_bars(days, interval):
     provider = provider_with(stonks.PolygonProvider, FakeResponse(200, {"results": [{"t": 1, "c": 2}]}), api_key="key")
@@ -279,6 +285,47 @@ def test_network_errors_do_not_leak_api_keys(monkeypatch, closed_port, caplog):
         provider.get_historical_data("AAPL", 30)
     assert "SECRET" not in str(excinfo.value)
     assert "SECRET" not in caplog.text
+
+
+@pytest.fixture
+def dropping_server():
+    """Start a server that drops the first `drops` connections and answers the others with {}."""
+    servers = []
+
+    def start(drops):
+        server = socket.create_server(("127.0.0.1", 0))
+        servers.append(server)
+        connections = []
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return  # closed at the end of the test
+                with conn:
+                    connections.append(conn)
+                    conn.recv(65536)
+                    if len(connections) > drops:
+                        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+
+        threading.Thread(target=serve, daemon=True).start()
+        return f"http://127.0.0.1:{server.getsockname()[1]}/x", connections
+
+    yield start
+    for server in servers:
+        server.close()
+
+
+def test_dropped_connections_are_retried_once(dropping_server):
+    url, connections = dropping_server(drops=1)
+    assert stonks.CoinGeckoProvider()._get_json(url) == {}
+    assert len(connections) == 2
+
+    url, connections = dropping_server(drops=5)
+    with pytest.raises(StonksError, match="could not reach CoinGecko"):
+        stonks.CoinGeckoProvider()._get_json(url)
+    assert len(connections) == 2
 
 
 def test_requests_time_out(monkeypatch):
