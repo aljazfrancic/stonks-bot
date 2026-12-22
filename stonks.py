@@ -79,6 +79,11 @@ DAY_MS = 24 * 60 * 60 * 1000
 # trading a stock has up to 1380 minute bars per trading day, so longer charts use daily bars
 POLYGON_MAX_BARS = 50000
 MAX_MINUTE_BAR_DAYS = 45
+# Fetch stocks from a few days earlier: if the market is closed when the chart starts, changes are
+# relative to the last price before that. US markets rarely close for more than 4 days in a row
+STOCK_LOOKBACK_DAYS = 5
+# Daily bars are stamped at midnight in New York, but their price is from 16:00, when the market closes
+STOCK_CLOSE_MS = 16 * 60 * 60 * 1000
 # Weekends, holidays and end-of-day plans leave gaps; mention missing data only beyond this
 MAX_GAP_DAYS = 10
 
@@ -209,7 +214,10 @@ class PolygonProvider(DataProvider):
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
     def get_historical_data(self, symbol: str, days: int) -> tuple[np.ndarray, np.ndarray]:
-        """Get (timestamps, close prices) for a stock symbol such as AAPL."""
+        """Get (timestamps, close prices) for a stock symbol such as AAPL.
+
+        The first price is the one at the start of the period, unless the stock is newer than that.
+        """
         if not self.api_key:
             raise StonksError("POLYGON API key not set")
         if not symbol:
@@ -218,13 +226,15 @@ class PolygonProvider(DataProvider):
         end_time = int(time.time() * 1000)
         start_time = end_time - days * DAY_MS
         interval = "day" if days > MAX_MINUTE_BAR_DAYS else "minute"
-        url = f"{POLYGON_BASE_URL}/ticker/{quote(symbol, safe='')}/range/1/{interval}/{start_time}/{end_time}"
+        fetch_from = start_time - STOCK_LOOKBACK_DAYS * DAY_MS
+        url = f"{POLYGON_BASE_URL}/ticker/{quote(symbol, safe='')}/range/1/{interval}/{fetch_from}/{end_time}"
+        no_data = "no data for this period (unknown symbol, market closed, or too recent for the API plan?)"
 
         data = self._get_json(url, {"limit": POLYGON_MAX_BARS})
         results = data.get("results") if isinstance(data, dict) else None
         if not results:
             logger.debug("Polygon.io response for %s: %s", symbol, data)
-            raise StonksError("no data for this period (unknown symbol, market closed, or too recent for the API plan?)")
+            raise StonksError(no_data)
         if data.get("next_url"):
             logger.warning("Polygon.io returned only the first %d bars for %s", len(results), symbol)
 
@@ -233,6 +243,16 @@ class PolygonProvider(DataProvider):
             prices = np.array([result["c"] for result in results], dtype=float)
         except (KeyError, TypeError, ValueError) as e:
             raise StonksError(f"unexpected response from {self.name}") from e
+
+        if interval == "day":
+            timestamps = np.minimum(timestamps + STOCK_CLOSE_MS, end_time)
+        earlier = int(np.searchsorted(timestamps, start_time, side="right"))
+        if earlier == len(timestamps):
+            raise StonksError(no_data)
+        if earlier:
+            # The last earlier price still applies when the period starts
+            timestamps, prices = timestamps[earlier - 1:], prices[earlier - 1:]
+            timestamps[0] = start_time
         return timestamps, prices
 
 

@@ -52,6 +52,17 @@ def provider_with(provider_class, *responses, api_key=None):
     return provider
 
 
+def polygon_with_bars(*bars, api_key="key"):
+    """Polygon.io provider that answers one request with (timestamp, price) bars."""
+    results = [{"t": timestamp, "c": price} for timestamp, price in bars]
+    return provider_with(stonks.PolygonProvider, FakeResponse(200, {"results": results}), api_key=api_key)
+
+
+def utc_ms(time):
+    """Milliseconds since the epoch for a UTC time like 2026-12-18T23:00."""
+    return datetime.datetime.fromisoformat(time + "+00:00").timestamp() * 1000
+
+
 @pytest.fixture
 def chart():
     """Chart with fake data: BTC rises, ETH falls, X: stocks rise, anything else is unknown."""
@@ -407,7 +418,7 @@ def test_api_keys_are_sent_in_headers_not_urls():
     assert stonks.PolygonProvider("SECRET").http.headers == {"Authorization": "Bearer SECRET"}
     assert stonks.CoinGeckoProvider("SECRET").http.headers == {"x-cg-demo-api-key": "SECRET"}
 
-    polygon = provider_with(stonks.PolygonProvider, FakeResponse(200, {"results": [{"t": 1, "c": 2}]}), api_key="SECRET")
+    polygon = polygon_with_bars((time.time() * 1000, 2), api_key="SECRET")
     coingecko = provider_with(stonks.CoinGeckoProvider, FakeResponse(200, {"prices": [[1, 2]]}), api_key="SECRET")
     polygon.get_historical_data("AAPL", 30)
     coingecko.get_historical_data("bitcoin", 30)
@@ -434,7 +445,7 @@ def test_malformed_api_keys_are_reported_without_being_sent_or_logged(provider_c
 
 @pytest.mark.parametrize("days, interval", [(1, "minute"), (45, "minute"), (46, "day"), (365, "day")])
 def test_long_stock_charts_use_daily_bars(days, interval):
-    provider = provider_with(stonks.PolygonProvider, FakeResponse(200, {"results": [{"t": 1, "c": 2}]}), api_key="key")
+    provider = polygon_with_bars((time.time() * 1000, 2))
     provider.get_historical_data("AAPL", days)
     _, url, _ = provider.http.requests[0]
     assert f"/range/1/{interval}/" in url
@@ -442,9 +453,54 @@ def test_long_stock_charts_use_daily_bars(days, interval):
 
 def test_minute_bars_fit_in_one_response():
     # Beyond the limit Polygon.io drops the newest bars; US stocks trade up to 23 hours a day
-    weeks, extra_days = divmod(stonks.MAX_MINUTE_BAR_DAYS, 7)
+    weeks, extra_days = divmod(stonks.MAX_MINUTE_BAR_DAYS + stonks.STOCK_LOOKBACK_DAYS, 7)
     trading_days = weeks * 5 + min(extra_days, 5)
     assert trading_days * 23 * 60 <= stonks.POLYGON_MAX_BARS
+
+
+@pytest.fixture
+def tuesday(monkeypatch):
+    """Set the time to Tuesday, 22 Dec 2026, 05:00 UTC (midnight in New York)."""
+    now = utc_ms("2026-12-22T05:00")
+    monkeypatch.setattr(stonks.time, "time", lambda: now / 1000)
+    return now
+
+
+def test_stock_changes_include_the_gap_after_a_weekend(tuesday):
+    # The chart starts on Saturday, when the market is closed: the price is still Friday's
+    monday = [(utc_ms("2026-12-21T02:00"), 90), (utc_ms("2026-12-21T21:00"), 99)]
+    provider = polygon_with_bars((utc_ms("2026-12-18T21:00"), 80), (utc_ms("2026-12-19T00:59"), 100), *monday)
+    timestamps, prices = provider.get_historical_data("AAPL", 3)
+    assert list(prices) == [100, 90, 99]
+    assert list(timestamps) == [tuesday - 3 * stonks.DAY_MS, *(t for t, _ in monday)]
+    fetched_from = int(provider.http.requests[0][1].split("/")[-2])
+    assert fetched_from == tuesday - (3 + stonks.STOCK_LOOKBACK_DAYS) * stonks.DAY_MS
+
+
+@pytest.mark.parametrize("now, expected", [("15:00", [100, 110, 120]), ("22:00", [110, 120])])
+def test_daily_bars_count_from_when_the_market_closes(monkeypatch, now, expected):
+    # Bars are stamped at midnight in New York (05:00 UTC), but their price is from 21:00 UTC
+    now = utc_ms(f"2026-12-22T{now}")
+    monkeypatch.setattr(stonks.time, "time", lambda: now / 1000)
+    start = now - 60 * stonks.DAY_MS  # Friday, 23 Oct
+    bars = (utc_ms("2026-10-22T05:00"), 100), (utc_ms("2026-10-23T05:00"), 110), (utc_ms("2026-12-22T05:00"), 120)
+    timestamps, prices = polygon_with_bars(*bars).get_historical_data("AAPL", 60)
+    assert list(prices) == expected
+    assert timestamps[0] == start
+    assert timestamps[-1] == min(now, utc_ms("2026-12-22T21:00"))  # never in the future
+    assert all(np.diff(timestamps) > 0)
+
+
+def test_new_stocks_start_at_their_first_price(tuesday):
+    bars = [(utc_ms("2026-12-21T15:00"), 50), (utc_ms("2026-12-21T16:00"), 60)]
+    timestamps, prices = polygon_with_bars(*bars).get_historical_data("NEW", 3)
+    assert list(zip(timestamps, prices)) == bars
+
+
+def test_stocks_without_trades_in_the_period_have_no_data(tuesday):
+    provider = polygon_with_bars((utc_ms("2026-12-18T21:00"), 80))
+    with pytest.raises(StonksError, match="no data for this period"):
+        provider.get_historical_data("OLD", 3)
 
 
 def test_network_errors_do_not_leak_api_keys(monkeypatch, closed_port, caplog):
