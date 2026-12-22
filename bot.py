@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 from stonks import (
     COMMAND_PREFIX,
     DEFAULT_DAYS,
+    MAX_CONCURRENT_CHARTS,
     MAX_DAYS,
     MIN_DAYS,
     StonksError,
@@ -31,9 +32,8 @@ from stonks import (
 
 logger = logging.getLogger(__name__)
 
-# Per-user cooldown between charts, and how many charts may be generated at once
+# Per-user cooldown between charts
 COOLDOWN_SECONDS = 10
-MAX_CONCURRENT_CHARTS = 2
 
 _last_request: dict[int, float] = {}
 _chart_slots = asyncio.Semaphore(MAX_CONCURRENT_CHARTS)

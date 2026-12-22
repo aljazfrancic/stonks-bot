@@ -306,6 +306,29 @@ def test_subtitle_mentions_lines_that_start_later(chart):
     assert subtitle(chart.create(30, ["BTC", "X:NEW", "X:NEWER"])[0]).endswith("2 lines start later")
 
 
+def test_subtitle_mentions_lines_that_end_earlier(chart):
+    # Otherwise a delisted stock looks like its price hasn't changed since
+    ended = make_series(n=5 * 24)
+    chart.coingecko_provider.get_historical_data = lambda coin_id, days: make_series(n=30 * 24)
+    chart.polygon_provider.get_historical_data = lambda symbol, days: ended
+    assert subtitle(chart.create(30, ["BTC", "X:OLD"])[0]).endswith("OLD only until 14 Oct 2025")
+    assert subtitle(chart.create(30, ["BTC", "X:OLD", "X:OLDER"])[0]).endswith("2 lines end earlier")
+
+
+def test_longest_subtitle_fits(chart):
+    # The data is too short, several lines start late and several end early
+    def history(symbol, days):
+        start, end = {"L": (700, 730), "E": (0, 30)}.get(symbol[0], (0, 730))
+        return np.linspace(start, end, 50) * stonks.DAY_MS + START_MS, np.linspace(1, 2, 50)
+
+    chart.polygon_provider.get_historical_data = history
+    tickers = ["X:ALL", *(f"X:L{i}" for i in range(4)), *(f"X:E{i}" for i in range(5))]
+    fig, _ = chart.create(3650, tickers)
+    assert_texts_fit(fig)
+    for note in ("data covers 730 of 3650 days", "4 lines start later", "5 lines end earlier"):
+        assert note in subtitle(fig)
+
+
 def test_create_png_frees_the_figure(chart):
     figures = []
     create_chart = chart._create_matplotlib_chart
@@ -474,6 +497,39 @@ def test_dropped_connections_are_retried_once(dropping_server):
     assert len(connections) == 2
 
 
+def test_simultaneous_charts_reuse_their_connections(caplog):
+    # Both requests are answered only once both have arrived, so they need two connections
+    both_arrived = threading.Barrier(stonks.MAX_CONCURRENT_CHARTS, timeout=5)
+
+    def serve(conn):
+        with conn:
+            conn.recv(65536)
+            both_arrived.wait()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            conn.recv(65536)  # keep the connection open until the client closes it
+
+    def accept():
+        for _ in range(stonks.MAX_CONCURRENT_CHARTS):
+            threading.Thread(target=serve, args=server.accept()[:1], daemon=True).start()
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        threading.Thread(target=accept, daemon=True).start()
+        provider = stonks.CoinGeckoProvider()
+        url = f"http://127.0.0.1:{server.getsockname()[1]}/x"
+        results = []
+        threads = [
+            threading.Thread(target=lambda: results.append(provider._get_json(url)), daemon=True)
+            for _ in range(stonks.MAX_CONCURRENT_CHARTS)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        provider.http.clear()
+    assert results == [{}] * stonks.MAX_CONCURRENT_CHARTS
+    assert "Connection pool is full" not in caplog.text
+
+
 def test_requests_time_out(monkeypatch):
     # A server that accepts connections but never answers
     server = socket.socket()
@@ -610,6 +666,16 @@ def test_cli_saves_charts_named_after_the_command(cli, tmp_path):
     assert cli(["--save", "--format", "svg", "--out-dir", str(tmp_path), "365", "BTC", "X:GOOG"]) == 0
     assert cli(["--save", "--out-dir", str(tmp_path)]) == 0
     assert sorted(path.name for path in tmp_path.iterdir()) == ["!stonks.png", "!stonks_365_BTC_X-GOOG.svg"]
+
+
+def test_cli_shortens_long_file_names(cli, tmp_path):
+    # File systems allow at most 255 characters; the names must still differ
+    for last in "AB":
+        tickers = [f"X:{i}".ljust(80, last) for i in range(stonks.MAX_TICKERS)]
+        assert cli(["--save", "--out-dir", str(tmp_path), "30", *tickers]) == 0
+    names = [path.name for path in tmp_path.iterdir()]
+    assert len(names) == 2
+    assert all(name.startswith("!stonks_30_X-0") and name.endswith(".png") and len(name) == 255 for name in names)
 
 
 def test_cli_strict_refuses_incomplete_charts(cli, tmp_path):

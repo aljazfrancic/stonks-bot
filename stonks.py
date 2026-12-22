@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import datetime
 import gc
+import hashlib
 import io
 import json
 import logging
@@ -43,6 +44,8 @@ DEFAULT_DAYS = 365
 MIN_DAYS = 1
 MAX_DAYS = 3650
 MAX_TICKERS = 10
+# How many charts the bot may generate at once
+MAX_CONCURRENT_CHARTS = 2
 STOCK_PREFIX = "X:"
 # Letters, digits and . : _ - (e.g. BTC, avalanche-2, X:BRK.B). Some CoinGecko ids are long, but
 # a reply that lists MAX_TICKERS skipped tickers must fit in a Discord message (2000 characters)
@@ -51,6 +54,8 @@ TICKER_PATTERN = re.compile(rf"[A-Za-z0-9][A-Za-z0-9.:_-]{{0,{MAX_TICKER_LENGTH 
 # Polygon.io symbols are case-sensitive: preferred shares have a lowercase p (e.g. X:BACpB, X:TYp)
 # and rights end in a lowercase r (e.g. X:CELGr)
 CASE_SENSITIVE_STOCK_PATTERN = re.compile(r"[Xx]:[A-Z]+(?:p[A-Z]?|r)")
+# Longest file name that common file systems allow
+MAX_FILENAME_LENGTH = 255
 
 # API Configuration
 POLYGON_BASE_URL = "https://api.polygon.io/v2/aggs"
@@ -151,8 +156,9 @@ class DataProvider:
         # Other stray characters (e.g. curly quotes) can't be sent either, see _get_json
         self._api_key_valid = not self.api_key or (self.api_key.isascii() and self.api_key.isprintable())
         # API keys travel in headers, never in URLs, so they can't leak into error messages or logs
+        # Keep a connection for every chart that may be generated at once; urllib3 warns about any extra ones
         self.http = urllib3.PoolManager(
-            timeout=HTTP_TIMEOUT, retries=HTTP_RETRIES, headers=self._auth_headers()
+            maxsize=MAX_CONCURRENT_CHARTS, timeout=HTTP_TIMEOUT, retries=HTTP_RETRIES, headers=self._auth_headers()
         )
 
     def _auth_headers(self) -> dict[str, str]:
@@ -437,7 +443,13 @@ def text_width(text: str, size: float, weight: str = "normal") -> float:
 
 def chart_filename(args: Sequence[str], format: str) -> str:
     """File name matching the command, e.g. `!stonks_365_BTC_X-GOOG.svg`."""
-    return COMMAND_PREFIX + "".join("_" + arg.replace(":", "-") for arg in args) + f".{format}"
+    name = COMMAND_PREFIX + "".join("_" + arg.replace(":", "-") for arg in args)
+    max_length = MAX_FILENAME_LENGTH - len(f".{format}")
+    if len(name) > max_length:
+        # The hash keeps the names of different commands different
+        suffix = "_" + hashlib.sha256(name.encode()).hexdigest()[:8]
+        name = name[:max_length - len(suffix)] + suffix
+    return f"{name}.{format}"
 
 
 def log_level_from_env() -> int:
@@ -583,22 +595,40 @@ class StonksChart:
         start, end = min(s.timestamps[0] for s in series), max(s.timestamps[-1] for s in series)
         dates = list(dict.fromkeys([format_date(start), format_date(end)]))  # just one if they are the same
         notes = [" to ".join(dates) + " (UTC)"]
+        zero_note = "every line starts at 0%"
         if len(series) > 1:
-            notes.append("every line starts at 0%")
+            notes.append(zero_note)
         covered = (end - start) / DAY_MS
         if days - covered > MAX_GAP_DAYS:
             # E.g. a recently listed stock, or an API plan with a short history
             notes.append(f"data covers {max(1, round(covered))} of {days} days")
-        late = [(name, s) for name, s in zip(names, series) if s.timestamps[0] - start > MAX_GAP_DAYS * DAY_MS]
+
+        # Lines that start late (e.g. a new stock) or end early (e.g. a delisted one)
+        max_gap = MAX_GAP_DAYS * DAY_MS
+        late = [
+            f"{name} only from {format_date(s.timestamps[0])}"
+            for name, s in zip(names, series) if s.timestamps[0] - start > max_gap
+        ]
+        early = [
+            f"{name} only until {format_date(s.timestamps[-1])}"
+            for name, s in zip(names, series) if end - s.timestamps[-1] > max_gap
+        ]
+        counted, named = [], []  # e.g. "1 line starts later" and "ABC only from 9 Dec 2026"
+        for lines, one, several in (
+            (late, "line starts later", "lines start later"), (early, "line ends earlier", "lines end earlier")
+        ):
+            if lines:
+                counted.append(f"{len(lines)} {one if len(lines) == 1 else several}")
+                named.append(lines[0] if len(lines) == 1 else counted[-1])
+
+        # Use the most detailed subtitle that fits; the axis shows 0% too, so that note can go
         separator = "  \N{MIDDLE DOT}  "
-        subtitle = separator.join(notes)
-        if late:
-            subtitle += f"{separator}{len(late)} line{'s start' if len(late) > 1 else ' starts'} later"
-        if len(late) == 1:
-            name, s = late[0]
-            detailed = separator.join([*notes, f"{name} only from {format_date(s.timestamps[0])}"])
-            if text_width(detailed, SUBTITLE_SIZE) <= width - 2 * MARGIN:
-                subtitle = detailed
+        subtitles = [
+            separator.join(parts)
+            for parts in ([*notes, *named], [*notes, *counted], [n for n in notes if n != zero_note] + counted)
+        ]
+        max_width = width - 2 * MARGIN
+        subtitle = next((s for s in subtitles if text_width(s, SUBTITLE_SIZE) <= max_width), subtitles[-1])
         fig.text(
             MARGIN / width, 1 - 54 / height, subtitle, va="center", size=SUBTITLE_SIZE, color=MUTED_TEXT_COLOR
         )
