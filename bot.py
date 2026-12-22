@@ -98,7 +98,8 @@ async def on_message(message: discord.Message) -> None:
     if not command_parts or command_parts[0] != COMMAND_PREFIX:
         return
 
-    logger.info("Received stonks command from %s: %s", message.author, message.content)
+    # %r keeps line breaks in the message from looking like separate log entries
+    logger.info("Received stonks command from %s: %r", message.author, message.content)
 
     try:
         days, tickers = parse_request(command_parts[1:])

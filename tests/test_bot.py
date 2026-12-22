@@ -85,6 +85,13 @@ def test_invalid_input_is_rejected_without_echoing_it(chart_requests):
     assert channel.sent == ["Error: Days must be a whole number between 1 and 3650."]
 
 
+def test_line_breaks_in_messages_do_not_fake_log_entries(chart_requests, caplog):
+    caplog.set_level("INFO")
+    asyncio.run(bot.on_message(make_message("!stonks\nERROR bot: Invalid Discord token!", FakeChannel())))
+    assert len(caplog.messages) == 1
+    assert "\n" not in caplog.messages[0]
+
+
 def test_replies_never_ping_anyone():
     mentions = bot.client.allowed_mentions
     assert not (mentions.everyone or mentions.users or mentions.roles)
