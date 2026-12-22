@@ -477,13 +477,16 @@ def test_stock_changes_include_the_gap_after_a_weekend(tuesday):
     assert fetched_from == tuesday - (3 + stonks.STOCK_LOOKBACK_DAYS) * stonks.DAY_MS
 
 
-@pytest.mark.parametrize("now, expected", [("15:00", [100, 110, 120]), ("22:00", [110, 120])])
-def test_daily_bars_count_from_when_the_market_closes(monkeypatch, now, expected):
-    # Bars are stamped at midnight in New York (05:00 UTC), but their price is from 21:00 UTC
+@pytest.mark.parametrize("stamp", ["05:00", "02:00"])
+@pytest.mark.parametrize("now, expected", [("15:00", [100, 110, 120]), ("19:00", [100, 110, 120]), ("22:00", [110, 120])])
+def test_daily_bars_count_from_when_the_market_closes(monkeypatch, now, expected, stamp):
+    # Bars are stamped at midnight in New York (05:00 UTC) or at 21:00 the evening before (02:00 UTC),
+    # but their price is from 21:00 UTC
     now = utc_ms(f"2026-12-22T{now}")
     monkeypatch.setattr(stonks.time, "time", lambda: now / 1000)
     start = now - 60 * stonks.DAY_MS  # Friday, 23 Oct
-    bars = (utc_ms("2026-10-22T05:00"), 100), (utc_ms("2026-10-23T05:00"), 110), (utc_ms("2026-12-22T05:00"), 120)
+    days = ("2026-10-22", 100), ("2026-10-23", 110), ("2026-12-22", 120)
+    bars = [(utc_ms(f"{day}T{stamp}"), price) for day, price in days]
     timestamps, prices = polygon_with_bars(*bars).get_historical_data("AAPL", 60)
     assert list(prices) == expected
     assert timestamps[0] == start

@@ -82,8 +82,10 @@ MAX_MINUTE_BAR_DAYS = 45
 # Fetch stocks from a few days earlier: if the market is closed when the chart starts, changes are
 # relative to the last price before that. US markets rarely close for more than 4 days in a row
 STOCK_LOOKBACK_DAYS = 5
-# Daily bars are stamped at midnight in New York, but their price is from 16:00, when the market closes
+# Daily bars are stamped at midnight in New York (04:00 or 05:00 UTC), or since 7 Dec 2026 at 21:00 the evening
+# before, when overnight trading opens (01:00 or 02:00 UTC). Their price is from 16:00, when the market closes
 STOCK_CLOSE_MS = 16 * 60 * 60 * 1000
+OVERNIGHT_MS = 3 * 60 * 60 * 1000
 # Weekends, holidays and end-of-day plans leave gaps; mention missing data only beyond this
 MAX_GAP_DAYS = 10
 
@@ -245,7 +247,8 @@ class PolygonProvider(DataProvider):
             raise StonksError(f"unexpected response from {self.name}") from e
 
         if interval == "day":
-            timestamps = np.minimum(timestamps + STOCK_CLOSE_MS, end_time)
+            overnight = np.where(timestamps % DAY_MS < OVERNIGHT_MS, OVERNIGHT_MS, 0)
+            timestamps = np.minimum(timestamps + overnight + STOCK_CLOSE_MS, end_time)
         earlier = int(np.searchsorted(timestamps, start_time, side="right"))
         if earlier == len(timestamps):
             raise StonksError(no_data)
